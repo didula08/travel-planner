@@ -52,7 +52,7 @@ travel_theme = st.selectbox(
 st.markdown("---")
 st.markdown(
     f"""
-    <div style="text-align:center; padding:15px; background-color:#ffecd1; border-radius:10px; margin-top:20px;">
+    <div style="text-align:center; padding:15px; background-color:#20b2aa; border-radius:10px; margin-top:20px;">
         <h3>🌟 Your {travel_theme} to {destination} is about to begin! 🌟</h3>
         <p>Let's find the best flights, stays, and experiences for your unforgettable journey.</p>
     </div>
