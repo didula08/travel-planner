@@ -1,4 +1,5 @@
 import json
+import io
 import streamlit as st
 from datetime import date
 from functools import lru_cache
@@ -13,6 +14,14 @@ from services.flights import (
 from agents.researcher import build_researcher
 from agents.planner import build_planner
 from agents.hotels import build_hotels_and_restaurants
+
+# --- PDF deps ---
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib import colors
+from reportlab.lib.units import mm
+
 
 # -------------------------
 # Streamlit Page Config
@@ -118,6 +127,122 @@ def _fetch_flights_cached(serp_key, src, dst, d_out, d_ret):
     return fetch_flights(serp_key, src, dst, d_out, d_ret)
 
 # -------------------------
+# Currency helper (USD)
+# -------------------------
+def _usd(s):
+    """
+    Format numbers as $X,XXX.XX.
+    If already string with '$' or 'USD', return as-is.
+    """
+    try:
+        if isinstance(s, str) and any(sym in s for sym in ["$", "USD"]):
+            return s
+        v = float(str(s).replace(",", ""))
+        return f"${v:,.2f}"
+    except Exception:
+        return str(s)
+
+# -------------------------
+# PDF helper
+# -------------------------
+def _render_pdf_bytes(
+    title: str,
+    params: dict,
+    flights: list,
+    hotels_text: str,
+    itinerary_text: str,
+) -> bytes:
+    """
+    Build a readable PDF in-memory from the generated plan.
+    """
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=18 * mm,
+        rightMargin=18 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+        title=title,
+    )
+    styles = getSampleStyleSheet()
+    H1 = styles["Title"]
+    H2 = styles["Heading2"]
+    P = styles["BodyText"]
+
+    story = []
+
+    # --- Title & summary ---
+    story.append(Paragraph(title, H1))
+    story.append(Spacer(1, 6))
+
+    summary_html = (
+        f"<b>From:</b> {params.get('source','')} &nbsp; "
+        f"<b>To:</b> {params.get('destination','')} &nbsp; "
+        f"<b>Dates:</b> {params.get('depart','')} → {params.get('return','')} &nbsp; "
+        f"<b>Theme:</b> {params.get('theme','')} &nbsp; "
+        f"<b>Budget:</b> {params.get('budget','')} &nbsp; "
+        f"<b>Class:</b> {params.get('flight_class','')} &nbsp; "
+        f"<b>Hotel:</b> {params.get('hotel_rating','')}"
+    )
+    story.append(Paragraph(summary_html, P))
+    story.append(Spacer(1, 10))
+
+    # --- Flights table (top 5) ---
+    story.append(Paragraph("Cheapest Flights", H2))
+    table_data = [["Airline", "Depart", "Arrive", "Duration (min)", "Price (USD)"]]
+
+    def _safe(s):
+        # ReportLab base fonts are Latin-1; strip emojis/odd chars to avoid crashes.
+        return str(s).encode("latin-1", "ignore").decode("latin-1")
+
+    for f in (flights or [])[:5]:
+        segs = f.get("flights") or []
+        dep_air = segs[0].get("departure_airport", {}) if segs else {}
+        arr_air = segs[-1].get("arrival_airport", {}) if segs else {}
+        airline = segs[0].get("airline", "N/A") if segs else "N/A"
+        dep_t = _safe(format_datetime(dep_air.get("time", "N/A")))
+        arr_t = _safe(format_datetime(arr_air.get("time", "N/A")))
+        duration = _safe(f.get("total_duration", "N/A"))
+        price = _safe(_usd(f.get("price", "N/A")))
+        table_data.append([_safe(airline), dep_t, arr_t, duration, price])
+
+    tbl = Table(table_data, hAlign="LEFT")
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eeeeee")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+                ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#fafafa")]),
+                ("LEFTPADDING", (0,0), (-1,-1), 4),
+                ("RIGHTPADDING", (0,0), (-1,-1), 4),
+                ("TOPPADDING", (0,0), (-1,-1), 3),
+                ("BOTTOMPADDING", (0,0), (-1,-1), 3),
+            ]
+        )
+    )
+    story.append(tbl)
+    story.append(Spacer(1, 12))
+
+    # --- Hotels & Restaurants ---
+    story.append(Paragraph("Hotels & Restaurants", H2))
+    story.append(Paragraph(_safe(hotels_text).replace("\n", "<br/>"), P))
+    story.append(Spacer(1, 10))
+
+    # --- Itinerary ---
+    story.append(Paragraph("Itinerary", H2))
+    story.append(Paragraph(_safe(itinerary_text).replace("\n", "<br/>"), P))
+
+    doc.build(story)
+    pdf_bytes = buf.getvalue()
+    buf.close()
+    return pdf_bytes
+
+
+# -------------------------
 # Main Action
 # -------------------------
 if st.button("🚀 Generate Travel Plan"):
@@ -130,7 +255,7 @@ if st.button("🚀 Generate Travel Plan"):
                 "arrival_id": destination,
                 "outbound_date": str(departure_date),
                 "return_date": str(return_date),
-                "currency": "INR",
+                "currency": "USD",  # ensure booking link in USD
                 "hl": "en",
             }
             flight_data = _fetch_flights_cached(
@@ -185,7 +310,7 @@ if st.button("🚀 Generate Travel Plan"):
             with cols[idx]:
                 airline_logo = flight.get("airline_logo", "")
                 flights_info = flight.get("flights") or []
-                price = flight.get("price", "N/A")
+                price = _usd(flight.get("price", "N/A"))  # ← format as USD
                 total_duration = flight.get("total_duration", "N/A")
 
                 dep = flights_info[0].get("departure_airport", {}) if flights_info else {}
@@ -228,3 +353,31 @@ if st.button("🚀 Generate Travel Plan"):
     st.write(itinerary_text)
 
     st.success("✅ Travel plan generated successfully!")
+
+    # ---------- Build downloadable PDF ----------
+    pdf_params = {
+        "source": source,
+        "destination": destination,
+        "depart": str(departure_date),
+        "return": str(return_date),
+        "theme": travel_theme,
+        "budget": budget,
+        "flight_class": flight_class,
+        "hotel_rating": hotel_rating,
+    }
+
+    pdf_bytes = _render_pdf_bytes(
+        title="AI-Powered Travel Plan",
+        params=pdf_params,
+        flights=cheapest_flights,
+        hotels_text=hotels_text,
+        itinerary_text=itinerary_text,
+    )
+
+    st.download_button(
+        "📥 Download Travel Plan (PDF)",
+        data=pdf_bytes,
+        file_name=f"travel_plan_{destination}_{departure_date}.pdf",
+        mime="application/pdf",
+        type="primary",
+    )
